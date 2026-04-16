@@ -1,0 +1,6 @@
+# Medusa extension index. Each [id] maps to a directory under the medusa-ide repo.
+# `source` is relative to the root of the checked-out medusa-ide repository.
+
+[html]
+source = "extensions/html"
+version = "0.3.1"

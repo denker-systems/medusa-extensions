@@ -1,0 +1,203 @@
+# Build extensions with the official zed-extension CLI blob (same as medusa-ide extension_tests),
+# upload archive.tar.gz to Supabase Storage, and upsert catalog tables (ide_extensions, ide_extension_versions).
+name: Publish extensions
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: publish-extensions-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZED_EXTENSION_CLI_SHA: 1fa7f1a3ec28ea1eae6db2e937d7a538fb10c0c7
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout registry
+        uses: actions/checkout@v4
+
+      - name: Checkout medusa-ide
+        uses: actions/checkout@v4
+        with:
+          repository: denker-systems/medusa-ide
+          path: medusa-ide
+          fetch-depth: 1
+
+      - name: Cache zed-extension CLI
+        id: cache-cli
+        uses: actions/cache@v4
+        with:
+          path: zed-extension
+          key: zed-extension-${{ env.ZED_EXTENSION_CLI_SHA }}
+
+      - name: Download zed-extension CLI
+        if: steps.cache-cli.outputs.cache-hit != 'true'
+        run: |
+          wget --quiet "https://zed-extension-cli.nyc3.digitaloceanspaces.com/${ZED_EXTENSION_CLI_SHA}/x86_64-unknown-linux-gnu/zed-extension" -O zed-extension
+          chmod +x zed-extension
+
+      - name: Publish each extension
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_SERVICE_ROLE_KEY:-}" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY — skipping publish (configure repo secrets to enable)."
+            exit 0
+          fi
+          python3 << 'PY'
+          import json
+          import os
+          import shutil
+          import subprocess
+          import tomllib
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib import error, request
+
+          root = Path(".").resolve()
+          cfg = tomllib.loads((root / "extensions.toml").read_text())
+          ide = root / "medusa-ide"
+          zed_ext = root / "zed-extension"
+          base_url = os.environ["SUPABASE_URL"].rstrip("/")
+          key = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
+
+          def rest_headers():
+              return {
+                  "apikey": key,
+                  "Authorization": f"Bearer {key}",
+                  "Content-Type": "application/json",
+              }
+
+          for ext_id, meta in cfg.items():
+              if not isinstance(meta, dict):
+                  continue
+              src_rel = meta.get("source")
+              declared = meta.get("version")
+              if not src_rel or not declared:
+                  raise SystemExit(f"Invalid entry for [{ext_id}]: need source and version")
+              src = (ide / src_rel).resolve()
+              if not src.is_dir():
+                  raise SystemExit(f"Missing source dir: {src}")
+
+              out = root / f"out-{ext_id}"
+              scratch = root / f"scratch-{ext_id}"
+              if out.exists():
+                  shutil.rmtree(out)
+              if scratch.exists():
+                  shutil.rmtree(scratch)
+              scratch.mkdir(parents=True, exist_ok=True)
+              out.mkdir(parents=True, exist_ok=True)
+
+              subprocess.run(
+                  [
+                      str(zed_ext),
+                      "--source-dir",
+                      str(src),
+                      "--scratch-dir",
+                      str(scratch),
+                      "--output-dir",
+                      str(out),
+                  ],
+                  check=True,
+              )
+              manifest_path = out / "manifest.json"
+              archive_path = out / "archive.tar.gz"
+              if not manifest_path.is_file() or not archive_path.is_file():
+                  raise SystemExit(f"Build did not produce manifest/archive for {ext_id}")
+
+              manifest = json.loads(manifest_path.read_text())
+              ver = str(manifest["version"])
+              if ver != str(declared):
+                  print(f"Warning: extensions.toml version {declared!r} != built manifest {ver!r} for [{ext_id}]")
+
+              blob_path = f"{ext_id}/{ver}/archive.tar.gz"
+              upload_url = f"{base_url}/storage/v1/object/extension-blobs/{blob_path}"
+              up_storage = request.Request(
+                  upload_url,
+                  data=archive_path.read_bytes(),
+                  method="POST",
+                  headers={
+                      "apikey": key,
+                      "Authorization": f"Bearer {key}",
+                      "Content-Type": "application/gzip",
+                      "x-upsert": "true",
+                  },
+              )
+              try:
+                  request.urlopen(up_storage)
+              except error.HTTPError as e:
+                  body = e.read().decode("utf-8", errors="replace")
+                  raise SystemExit(f"Storage upload failed {e.code}: {body}") from e
+
+              published_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+              provides = sorted(manifest.get("provides") or [])
+
+              get_dc = request.Request(
+                  f"{base_url}/rest/v1/ide_extensions?id=eq.{ext_id}&select=download_count",
+                  headers={"apikey": key, "Authorization": f"Bearer {key}"},
+              )
+              try:
+                  with request.urlopen(get_dc) as resp:
+                      prev = json.loads(resp.read().decode())
+                  dc = int(prev[0]["download_count"]) if prev else 0
+              except Exception:
+                  dc = 0
+
+              row = {
+                  "id": ext_id,
+                  "name": manifest["name"],
+                  "version": ver,
+                  "description": manifest.get("description"),
+                  "authors": manifest.get("authors") or [],
+                  "repository": manifest["repository"],
+                  "schema_version": manifest.get("schema_version"),
+                  "wasm_api_version": manifest.get("wasm_api_version"),
+                  "provides": provides,
+                  "published_at": published_at,
+                  "blob_path": blob_path,
+                  "download_count": dc,
+              }
+              merge_req = request.Request(
+                  f"{base_url}/rest/v1/ide_extensions?on_conflict=id",
+                  data=json.dumps(row).encode(),
+                  method="POST",
+                  headers={
+                      **rest_headers(),
+                      "Prefer": "resolution=merge-duplicates,return=minimal",
+                  },
+              )
+              request.urlopen(merge_req)
+
+              v_row = {
+                  "extension_id": ext_id,
+                  "version": ver,
+                  "name": manifest["name"],
+                  "description": manifest.get("description"),
+                  "authors": manifest.get("authors") or [],
+                  "repository": manifest["repository"],
+                  "schema_version": manifest.get("schema_version"),
+                  "wasm_api_version": manifest.get("wasm_api_version"),
+                  "provides": provides,
+                  "published_at": published_at,
+                  "blob_path": blob_path,
+                  "download_count": 0,
+              }
+              v_merge = request.Request(
+                  f"{base_url}/rest/v1/ide_extension_versions?on_conflict=extension_id,version",
+                  data=json.dumps(v_row).encode(),
+                  method="POST",
+                  headers={
+                      **rest_headers(),
+                      "Prefer": "resolution=merge-duplicates,return=minimal",
+                  },
+              )
+              request.urlopen(v_merge)
+              print(f"Published {ext_id} {ver} -> {blob_path}")
+          PY
