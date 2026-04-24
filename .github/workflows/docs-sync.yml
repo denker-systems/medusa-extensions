@@ -1,0 +1,29 @@
+name: Docs pipeline
+
+on:
+  push:
+    paths:
+      - "**/*.md"
+      - "tools/docs/**"
+      - ".github/workflows/docs-sync.yml"
+      - ".github/actions/docs-sync/**"
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      MEDUSA_HUB_ADMIN_API_URL: ${{ secrets.MEDUSA_HUB_ADMIN_API_URL }}
+      MEDUSA_HUB_SUPABASE_ANON_KEY: ${{ secrets.MEDUSA_HUB_SUPABASE_ANON_KEY }}
+      MEDUSA_HUB_DOCS_SYNC_TOKEN: ${{ secrets.MEDUSA_HUB_DOCS_SYNC_TOKEN }}
+      TES_ADMIN_API_URL: ${{ secrets.TES_ADMIN_API_URL }}
+      TES_SUPABASE_ANON_KEY: ${{ secrets.TES_SUPABASE_ANON_KEY }}
+      TES_DOCS_SYNC_TOKEN: ${{ secrets.TES_DOCS_SYNC_TOKEN }}
+      TES_ADMIN_DOCS_SYNC_TOKEN: ${{ secrets.TES_ADMIN_DOCS_SYNC_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/docs-sync
+        with:
+          repo: medusa-extensions

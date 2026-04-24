@@ -1,0 +1,34 @@
+name: Docs pipeline sync
+description: Validate markdown, build manifest, optional publish to hub + tes-repo admin_docs
+inputs:
+  repo:
+    description: medusa-ide, medusa-hub, tes-repo, or medusa-extensions
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+    - name: Validate docs frontmatter
+      shell: bash
+      env:
+        DOCS_PIPELINE_REPO: ${{ inputs.repo }}
+      run: node tools/docs/validate.mjs
+    - name: Build pipeline manifest
+      shell: bash
+      env:
+        DOCS_PIPELINE_REPO: ${{ inputs.repo }}
+      run: node tools/docs/build-manifest.mjs
+    - name: Sync to hub + tes (optional)
+      shell: bash
+      env:
+        DOCS_PIPELINE_REPO: ${{ inputs.repo }}
+        MEDUSA_HUB_ADMIN_API_URL: ${{ env.MEDUSA_HUB_ADMIN_API_URL }}
+        MEDUSA_HUB_SUPABASE_ANON_KEY: ${{ env.MEDUSA_HUB_SUPABASE_ANON_KEY }}
+        MEDUSA_HUB_DOCS_SYNC_TOKEN: ${{ env.MEDUSA_HUB_DOCS_SYNC_TOKEN }}
+        TES_ADMIN_API_URL: ${{ env.TES_ADMIN_API_URL }}
+        TES_SUPABASE_ANON_KEY: ${{ env.TES_SUPABASE_ANON_KEY }}
+        TES_DOCS_SYNC_TOKEN: ${{ env.TES_DOCS_SYNC_TOKEN }}
+        TES_ADMIN_DOCS_SYNC_TOKEN: ${{ env.TES_ADMIN_DOCS_SYNC_TOKEN }}
+      run: node tools/docs/sync-ci.mjs
