@@ -3,3 +3,7 @@
 out/
 scratch/
 medusa-ide/
+
+# Claude Code workspace — local only, never tracked. Rules, skills and hooks are shared
+# between machines by hand rather than through git.
+.claude/
